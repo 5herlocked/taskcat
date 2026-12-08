@@ -1,0 +1,308 @@
+# Release workflow
+#
+# Every push to main starts `detect`, a read-only job. It decides whether the
+# head commit is the merge of a release pull request, reads the version, and
+# builds the package for a release. One of two jobs follows:
+#
+#   release   The head commit is a release merge. The job tags the commit,
+#             creates the GitHub release and publishes the package that
+#             `detect` built to PyPI. It is in the `release` environment. When
+#             that environment has required reviewers (see the setup below),
+#             the job waits for a maintainer's approval before it does any of
+#             this. `detect` fails for a release when it does not.
+#   prepare   Any other commit. The job bumps the patch version on the release
+#             branch and opens or updates the release pull request.
+#
+# No job keeps a token in the checkout. `detect` holds no write permission and
+# is the only job that installs and runs Python tools (poetry). `release` and
+# `prepare` hold the write permissions and run git, gh and pinned actions.
+#
+# ─── Required setup ───────────────────────────────────────────────────────────
+#
+# GitHub: an environment named `release` with
+#   - required reviewers: the taskcat maintainers
+#   - "Prevent self-review" on
+#   - "Allow administrators to bypass configured protection rules" off
+#   - deployment branches limited to main
+#   Create it before this workflow reaches main. GitHub creates a missing
+#   environment with no protection when a job names it.
+#
+# GitHub: Settings → Actions → General → "Allow GitHub Actions to create and
+#   approve pull requests" on. `prepare` opens the release pull request with the
+#   workflow token. The checks of that pull request start after a person with
+#   write access selects "Approve workflows to run".
+#
+# PyPI: project `taskcat` → Publishing → trusted publisher with
+#   owner aws-ia, repository taskcat, workflow release.yml, environment release.
+#   PyPI then accepts an upload only from a job in that environment. Remove a
+#   publisher for this workflow that names no environment.
+
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      force_release:
+        description: "Force a release (skip commit message check)"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+# Each job declares what it needs.
+permissions: {}
+
+jobs:
+  detect:
+    name: Detect release
+    # A manual run can start from any branch. This stops a run from the wrong
+    # branch early; the `release` environment and the PyPI publisher enforce it.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      is_release: ${{ steps.detect.outputs.is_release }}
+      version: ${{ steps.version.outputs.current }}
+      next_version: ${{ steps.version.outputs.next }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.10"
+
+      - name: Install poetry
+        run: |
+          pip install poetry
+
+      - name: Detect release merge commit
+        id: detect
+        env:
+          FORCE_RELEASE: ${{ github.event.inputs.force_release }}
+        run: |
+          LAST_COMMIT_MESSAGE=$(git log --format=%B -n 1 | head -n 1)
+
+          if [[ "${FORCE_RELEASE}" == "true" ]]; then
+            echo "is_release=true" >> "$GITHUB_OUTPUT"
+            echo "Forced release via workflow_dispatch"
+          # Anchored to the aws-ia org (matching the original Travis/ABP pattern) so a
+          # fork branch named release-* cannot trigger a release when merged.
+          elif echo "${LAST_COMMIT_MESSAGE}" | grep -iE "Merge pull request.*from aws-ia/release.*"; then
+            echo "is_release=true" >> "$GITHUB_OUTPUT"
+            echo "Release merge commit detected"
+          else
+            echo "is_release=false" >> "$GITHUB_OUTPUT"
+            echo "Not a release merge commit"
+          fi
+
+      # The approval is a setting of the environment, not of this file, and
+      # GitHub creates a missing environment with no protection. For a release,
+      # stop here unless `release` exists and has required reviewers. The
+      # release job then cannot start without the gate.
+      - name: Require a protected release environment
+        if: steps.detect.outputs.is_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! rules="$(gh api "repos/${GITHUB_REPOSITORY}/environments/release" --jq '[.protection_rules[].type] | join(",")')"; then
+            echo "::error::Could not read the release environment. Create it with required reviewers before a release."
+            exit 1
+          fi
+          case ",${rules}," in
+            *,required_reviewers,*)
+              echo "The release environment has required reviewers."
+              ;;
+            *)
+              echo "::error::The release environment has no required reviewers. Add them before a release."
+              exit 1
+              ;;
+          esac
+
+      # `next` is the version that `prepare` puts on the release branch.
+      - name: Get version
+        id: version
+        run: |
+          VERSION=$(poetry version -s)
+          NEXT_VERSION=$(poetry version patch --dry-run -s)
+          echo "current=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "next=${NEXT_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Build distribution
+        if: steps.detect.outputs.is_release == 'true'
+        run: |
+          poetry build
+
+      - name: Upload distribution
+        if: steps.detect.outputs.is_release == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  # =============================================================
+  # Release path: tag, GitHub release, PyPI publish
+  # =============================================================
+  release:
+    name: Tag and publish
+    needs: detect
+    if: needs.detect.outputs.is_release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Waits here for a maintainer's approval.
+    environment: release
+    permissions:
+      contents: write # the tag and the GitHub release
+      id-token: write # PyPI Trusted Publishing (OIDC)
+    env:
+      VERSION: ${{ needs.detect.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # First, so that a missing package stops the job before the tag exists.
+      - name: Download distribution
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+
+      # The checkout keeps no token, so each step that pushes gets one from its
+      # own environment through the gh credential helper.
+      - name: Create git tag with changelog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          gh auth setup-git
+          LAST_RELEASE_COMMIT=$(git rev-list --tags --max-count=1 || echo "")
+          if [ -n "${LAST_RELEASE_COMMIT}" ]; then
+            TAG_BODY=$(git --no-pager log --no-merges --oneline "${LAST_RELEASE_COMMIT}..HEAD" --pretty='- %h %s')
+          else
+            TAG_BODY=$(git --no-pager log --no-merges --oneline --pretty='- %h %s')
+          fi
+          git tag -a "${VERSION}" -m "${TAG_BODY}"
+          git push origin "refs/tags/${VERSION}"
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${VERSION}" --title "${VERSION}" --generate-notes
+
+      # Publishes via PyPI Trusted Publishing (OIDC) — no long-lived token.
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  # =============================================================
+  # Non-release path: bump patch version, force-push release branch
+  # =============================================================
+  prepare:
+    name: Update the release pull request
+    needs: detect
+    if: needs.detect.outputs.is_release == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # the release branch
+      pull-requests: write # the release pull request
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # `detect` ran poetry to find the next version. This job runs no Python
+      # tool: it takes the two version numbers, checks their form, and changes
+      # the one version line itself.
+      - name: Bump version
+        id: bump
+        env:
+          CURRENT_VERSION: ${{ needs.detect.outputs.version }}
+          VERSION: ${{ needs.detect.outputs.next_version }}
+        run: |
+          # Skip if commit message already contains Bump or Release
+          LAST_COMMIT_MESSAGE=$(git log --format=%B -n 1 | head -n 1)
+          if echo "${LAST_COMMIT_MESSAGE}" | grep -iE "(Bump|Release taskcat)"; then
+            echo "Skipping version bump - already a bump/release commit"
+            echo "bumped=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          for v in "${CURRENT_VERSION}" "${VERSION}"; do
+            if [[ ! "${v}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Expected a version of the form 1.2.3, got '${v}'."
+              exit 1
+            fi
+          done
+
+          # Bump patch version
+          sed -i "s/^version = \"${CURRENT_VERSION//./\\.}\"\$/version = \"${VERSION}\"/" pyproject.toml
+          if [[ "$(git diff --numstat)" != "1"$'\t'"1"$'\t'"pyproject.toml" ]]; then
+            echo "::error::The bump from ${CURRENT_VERSION} to ${VERSION} must change one line of pyproject.toml."
+            git diff --stat
+            exit 1
+          fi
+          RELEASE_BRANCH="release/v$(echo "${VERSION}" | cut -f1-2 -d .)"
+
+          # Commit the version bump
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add pyproject.toml
+          git commit -m "Release: v${VERSION}"
+
+          {
+            echo "bumped=true"
+            echo "version=${VERSION}"
+            echo "release_branch=${RELEASE_BRANCH}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Update release branch and pull request
+        if: steps.bump.outputs.bumped == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.bump.outputs.version }}
+          RELEASE_BRANCH: ${{ steps.bump.outputs.release_branch }}
+        run: |
+          # Force-push to release branch
+          gh auth setup-git
+          git push origin "HEAD:refs/heads/${RELEASE_BRANCH}" --force
+
+          # Create or update the release PR
+          OPEN_PR=$(gh pr list --state open --base main --head "${RELEASE_BRANCH}" --limit 1 --json number --jq '.[0].number // empty')
+
+          if [ -z "${OPEN_PR}" ]; then
+            gh pr create \
+              --title "Release taskcat [${VERSION}]" \
+              --head "${RELEASE_BRANCH}" \
+              --base main \
+              --body ""
+            OPEN_PR=$(gh pr list --state open --base main --head "${RELEASE_BRANCH}" --limit 1 --json number --jq '.[0].number // empty')
+          fi
+
+          # Update PR body with changelog
+          if [ -n "${OPEN_PR}" ]; then
+            LAST_RELEASE_COMMIT=$(git rev-list --tags --max-count=1 || echo "")
+            if [ -n "${LAST_RELEASE_COMMIT}" ]; then
+              TAG_BODY=$(git --no-pager log --no-merges --oneline "${LAST_RELEASE_COMMIT}..HEAD" --pretty='- %h %s')
+            else
+              TAG_BODY=$(git --no-pager log --no-merges --oneline --pretty='- %h %s')
+            fi
+            gh pr edit "${OPEN_PR}" --body "${TAG_BODY}"
+          fi

@@ -1,0 +1,150 @@
+# End-to-End Tests Workflow
+#
+# Runs all test scripts in e2e/tests/ with coverage instrumentation.
+#
+# ─── Required Setup ───────────────────────────────────────────────────────────
+#
+# The job gets AWS credentials through GitHub OIDC only. It has no stored keys,
+# and it fails when the role cannot be assumed.
+#
+#   1. Create an IAM OIDC identity provider for GitHub Actions in your AWS account:
+#      - Provider URL: https://token.actions.githubusercontent.com
+#      - Audience: sts.amazonaws.com
+#   2. Create or update the 'taskcat-e2e-test' IAM role with:
+#      - AdministratorAccess policy (needed for CloudFormation stack operations)
+#      - Trust policy allowing the GitHub OIDC provider for this repo:
+#        {
+#          "Version": "2012-10-17",
+#          "Statement": [{
+#            "Effect": "Allow",
+#            "Principal": {
+#              "Federated": "arn:aws:iam::<ACCOUNT_ID>:oidc-provider/token.actions.githubusercontent.com"
+#            },
+#            "Action": "sts:AssumeRoleWithWebIdentity",
+#            "Condition": {
+#              "StringEquals": {
+#                "token.actions.githubusercontent.com:aud": "sts.amazonaws.com"
+#              },
+#              "StringLike": {
+#                "token.actions.githubusercontent.com:sub": "repo:<ORG>/<REPO>:ref:refs/heads/main"
+#              }
+#            }
+#          }]
+#        }
+#      A repository that uses GitHub's immutable subject format has IDs in the
+#      subject. Read the prefix for the repository and append the branch:
+#        gh api repos/<ORG>/<REPO>/actions/oidc/customization/sub --jq .sub_claim_prefix
+#        <prefix>:ref:refs/heads/main
+#   3. Set repository secret:
+#      - E2E_ROLE_ARN: The ARN of the 'taskcat-e2e-test' role
+#        (e.g., arn:aws:iam::123456789012:role/taskcat-e2e-test)
+#
+# ─── Notes ────────────────────────────────────────────────────────────────────
+#
+# - Only triggers on push to main (not PRs) to prevent credential exposure to forks
+# - The 'taskcat-e2e-test' role requires AdministratorAccess for CloudFormation operations
+# - test_cli.sh and test_stack_url_helper.sh require valid AWS credentials
+# - Coverage is collected across all test scripts and uploaded as an artifact
+#
+
+name: E2E Tests
+
+on:
+  push:
+    branches: [main]
+
+# Required for GitHub OIDC token retrieval
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  e2e-tests:
+    runs-on: ubuntu-latest
+    # test_cli.sh creates real CloudFormation stacks; cap the job so a wedged
+    # stack can't hold the runner (and the concurrency lock) for the 6h default.
+    timeout-minutes: 45
+    # Prevent concurrent e2e runs that could conflict on AWS resources
+    concurrency:
+      group: e2e-tests-${{ github.ref }}
+      cancel-in-progress: true
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      # Without these, the credentials action looks for other AWS credentials on
+      # the runner. Stop first, so that the job uses GitHub OIDC or nothing.
+      - name: Require GitHub OIDC and the e2e role
+        env:
+          ROLE_ARN: ${{ secrets.E2E_ROLE_ARN }}
+        run: |
+          : "${ROLE_ARN:?The secret E2E_ROLE_ARN is not set}"
+          : "${ACTIONS_ID_TOKEN_REQUEST_URL:?This job has no GitHub OIDC token endpoint}"
+          : "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:?This job has no GitHub OIDC request token}"
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ secrets.E2E_ROLE_ARN }}
+          aws-region: us-east-1
+          role-session-name: github-e2e-test
+
+      - name: Verify AWS identity
+        run: aws sts get-caller-identity
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r dev-requirements.txt -r requirements.txt
+          pip install coverage
+          pip install -e .
+
+      - name: Run e2e tests with coverage
+        working-directory: e2e/tests
+        env:
+          # The test scripts read these two variables.
+          COV_CMD: "coverage run -a --source ../../taskcat/ --omit ../../taskcat/_stacker.py"
+          BIN: "../../bin/taskcat"
+        run: |
+          # Remove stale coverage data
+          rm -f .coverage
+
+          FAILED=0
+
+          for t in help.sh lint.sh package.sh test_cli.sh test_import.sh test_stack_url_helper.sh; do
+            echo "──────────────────────────────────────────────"
+            echo "Running: ${t}"
+            echo "──────────────────────────────────────────────"
+            chmod +x ./${t}
+            if ! BIN="${BIN}" COV_CMD="${COV_CMD}" ./${t}; then
+              echo "FAILED: ${t}"
+              FAILED=1
+            fi
+          done
+
+          # Generate coverage report
+          coverage report | tee ../../cov_report
+
+          if [[ ${FAILED} -ne 0 ]]; then
+            echo "One or more e2e tests FAILED"
+            exit 1
+          fi
+
+          echo "ALL E2E TESTS PASSED"
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-coverage-report
+          path: |
+            cov_report
+            e2e/tests/.coverage
+          include-hidden-files: true
