@@ -1,19 +1,21 @@
 # Release workflow
 #
 # Every push to main starts `detect`, a read-only job. It decides whether the
-# head commit is the merge of a release pull request, and it builds the package
-# when it is. One of two jobs follows:
+# head commit is the merge of a release pull request, reads the version, and
+# builds the package for a release. One of two jobs follows:
 #
 #   release   The head commit is a release merge. The job tags the commit,
 #             creates the GitHub release and publishes the package that
-#             `detect` built to PyPI. It is in the `release` environment, so it
-#             waits for a maintainer's approval before it does any of this.
+#             `detect` built to PyPI. It is in the `release` environment. When
+#             that environment has required reviewers (see the setup below),
+#             the job waits for a maintainer's approval before it does any of
+#             this. `detect` fails for a release when it does not.
 #   prepare   Any other commit. The job bumps the patch version on the release
 #             branch and opens or updates the release pull request.
 #
 # No job keeps a token in the checkout. `detect` holds no write permission and
-# is the only job in the release path that installs build tools. `release`
-# holds the write and OIDC permissions and runs no build tool.
+# is the only job that installs and runs Python tools (poetry). `release` and
+# `prepare` hold the write permissions and run git, gh and pinned actions.
 #
 # ─── Required setup ───────────────────────────────────────────────────────────
 #
@@ -22,11 +24,18 @@
 #   - "Prevent self-review" on
 #   - "Allow administrators to bypass configured protection rules" off
 #   - deployment branches limited to main
+#   Create it before this workflow reaches main. GitHub creates a missing
+#   environment with no protection when a job names it.
+#
+# GitHub: Settings → Actions → General → "Allow GitHub Actions to create and
+#   approve pull requests" on. `prepare` opens the release pull request with the
+#   workflow token. The checks of that pull request start after a person with
+#   write access selects "Approve workflows to run".
 #
 # PyPI: project `taskcat` → Publishing → trusted publisher with
 #   owner aws-ia, repository taskcat, workflow release.yml, environment release.
-#   With the environment in the publisher, PyPI accepts an upload only from an
-#   approved run of this workflow.
+#   PyPI then accepts an upload only from a job in that environment. Remove a
+#   publisher for this workflow that names no environment.
 
 name: Release
 
@@ -61,6 +70,7 @@ jobs:
     outputs:
       is_release: ${{ steps.detect.outputs.is_release }}
       version: ${{ steps.version.outputs.current }}
+      next_version: ${{ steps.version.outputs.next }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -96,11 +106,37 @@ jobs:
             echo "Not a release merge commit"
           fi
 
+      # The approval is a setting of the environment, not of this file, and
+      # GitHub creates a missing environment with no protection. For a release,
+      # stop here unless `release` exists and has required reviewers. The
+      # release job then cannot start without the gate.
+      - name: Require a protected release environment
+        if: steps.detect.outputs.is_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! rules="$(gh api "repos/${GITHUB_REPOSITORY}/environments/release" --jq '[.protection_rules[].type] | join(",")')"; then
+            echo "::error::Could not read the release environment. Create it with required reviewers before a release."
+            exit 1
+          fi
+          case ",${rules}," in
+            *,required_reviewers,*)
+              echo "The release environment has required reviewers."
+              ;;
+            *)
+              echo "::error::The release environment has no required reviewers. Add them before a release."
+              exit 1
+              ;;
+          esac
+
+      # `next` is the version that `prepare` puts on the release branch.
       - name: Get version
         id: version
         run: |
           VERSION=$(poetry version -s)
+          NEXT_VERSION=$(poetry version patch --dry-run -s)
           echo "current=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "next=${NEXT_VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Build distribution
         if: steps.detect.outputs.is_release == 'true'
@@ -192,18 +228,14 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.10"
-
-      - name: Install poetry
-        run: |
-          pip install poetry
-
-      # This step runs poetry and gets no token.
+      # `detect` ran poetry to find the next version. This job runs no Python
+      # tool: it takes the two version numbers, checks their form, and changes
+      # the one version line itself.
       - name: Bump version
         id: bump
+        env:
+          CURRENT_VERSION: ${{ needs.detect.outputs.version }}
+          VERSION: ${{ needs.detect.outputs.next_version }}
         run: |
           # Skip if commit message already contains Bump or Release
           LAST_COMMIT_MESSAGE=$(git log --format=%B -n 1 | head -n 1)
@@ -213,9 +245,20 @@ jobs:
             exit 0
           fi
 
+          for v in "${CURRENT_VERSION}" "${VERSION}"; do
+            if [[ ! "${v}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Expected a version of the form 1.2.3, got '${v}'."
+              exit 1
+            fi
+          done
+
           # Bump patch version
-          poetry version patch
-          VERSION=$(poetry version -s)
+          sed -i "s/^version = \"${CURRENT_VERSION//./\\.}\"\$/version = \"${VERSION}\"/" pyproject.toml
+          if [[ "$(git diff --numstat)" != "1"$'\t'"1"$'\t'"pyproject.toml" ]]; then
+            echo "::error::The bump from ${CURRENT_VERSION} to ${VERSION} must change one line of pyproject.toml."
+            git diff --stat
+            exit 1
+          fi
           RELEASE_BRANCH="release/v$(echo "${VERSION}" | cut -f1-2 -d .)"
 
           # Commit the version bump
@@ -239,7 +282,7 @@ jobs:
         run: |
           # Force-push to release branch
           gh auth setup-git
-          git push origin "HEAD:${RELEASE_BRANCH}" --force
+          git push origin "HEAD:refs/heads/${RELEASE_BRANCH}" --force
 
           # Create or update the release PR
           OPEN_PR=$(gh pr list --state open --base main --head "${RELEASE_BRANCH}" --limit 1 --json number --jq '.[0].number // empty')
