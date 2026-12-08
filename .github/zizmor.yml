@@ -1,0 +1,12 @@
+# zizmor configuration. https://docs.zizmor.sh/configuration/
+#
+# The workflow lint job runs `zizmor --min-severity=medium` with this file
+# (.github/workflows/workflow-lint.yml).
+
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        # Every action is pinned to a full commit SHA, with the version in a
+        # comment. A tag or a branch can be moved to other code.
+        "*": hash-pin

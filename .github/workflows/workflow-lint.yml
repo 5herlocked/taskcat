@@ -1,0 +1,82 @@
+# Workflow lint
+#
+# Checks the GitHub Actions configuration of this repository on every pull
+# request and on every push to main:
+#
+#   actionlint   workflow syntax and expressions, and shellcheck on `run:` scripts
+#   zizmor       security audit: unpinned actions, checkout tokens left on disk,
+#                broad permissions, template injection, dangerous triggers
+#
+# Each job fails on any finding. The job names, `actionlint` and `zizmor`, are
+# the status checks that main requires. There is no `paths:` filter: a required
+# check that does not run stays pending and blocks the pull request.
+#
+# A deliberate exception is an inline `# zizmor: ignore[<rule>]` comment with
+# the reason next to it.
+
+name: Workflow lint
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  ACTIONLINT_VERSION: "1.7.12"
+  # SHA-256 of actionlint_<version>_linux_amd64.tar.gz, from the release's checksums file.
+  ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+  ZIZMOR_VERSION: "1.33.1"
+
+jobs:
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install actionlint
+        run: |
+          archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL -o "${RUNNER_TEMP}/${archive}" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${archive}"
+          echo "${ACTIONLINT_SHA256}  ${RUNNER_TEMP}/${archive}" | sha256sum --check
+          tar -xzf "${RUNNER_TEMP}/${archive}" -C "${RUNNER_TEMP}" actionlint
+          "${RUNNER_TEMP}/actionlint" --version
+
+      - name: Run actionlint
+        run: |
+          # Without shellcheck, actionlint skips the shell checks and reports
+          # nothing. Name the binary, so that a runner without it fails here.
+          shellcheck="$(command -v shellcheck)"
+          "${shellcheck}" --version
+          "${RUNNER_TEMP}/actionlint" -color -shellcheck "${shellcheck}"
+
+  zizmor:
+    name: zizmor
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install zizmor
+        run: |
+          pipx install "zizmor==${ZIZMOR_VERSION}"
+          zizmor --version
+
+      - name: Run zizmor
+        env:
+          # The online audits read the GitHub API, for example to check that a
+          # pinned SHA belongs to the action's repository. Read access is enough.
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          zizmor --min-severity=medium --no-progress .

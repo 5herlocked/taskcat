@@ -36,7 +36,13 @@
 name: E2E on request
 
 on:
-  issue_comment:
+  # zizmor reports issue_comment as a dangerous trigger: a workflow that checks
+  # out pull request code on this event runs that code with the repository's
+  # token. This workflow checks out no code. It checks the commenter's access,
+  # pins the head commit and starts a build in AWS, as the top of this file
+  # describes. The trigger is what makes GitHub take the workflow from the
+  # default branch, where a pull request cannot change it.
+  issue_comment: # zizmor: ignore[dangerous-triggers]
     types: [created]
 
 permissions: {}
