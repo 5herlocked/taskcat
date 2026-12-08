@@ -33,7 +33,7 @@ name: Release
 on:
   push:
     branches:
-      - main
+      - probe-release
   workflow_dispatch:
     inputs:
       force_release:
@@ -53,7 +53,7 @@ jobs:
     name: Detect release
     # A manual run can start from any branch. This stops a run from the wrong
     # branch early; the `release` environment and the PyPI publisher enforce it.
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/probe-release'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -170,8 +170,10 @@ jobs:
           gh release create "${VERSION}" --title "${VERSION}" --generate-notes
 
       # Publishes via PyPI Trusted Publishing (OIDC) — no long-lived token.
-      - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+      - name: Publish to PyPI (probe - lists the package, uploads nothing)
+        run: |
+          ls -l dist/
+          test -n "$(ls dist/*.whl)" && test -n "$(ls dist/*.tar.gz)"
 
   # =============================================================
   # Non-release path: bump patch version, force-push release branch
