@@ -1,8 +1,8 @@
 exclude: ^(.pre-commit-config.yaml|.bumpversion.cfg)$
 fail_fast: true
 repos:
-  - repo: https://github.com/pre-commit/mirrors-isort
-    rev: v5.10.1
+  - repo: https://github.com/PyCQA/isort
+    rev: 5.13.2
     hooks:
       - id: isort
   - repo: https://github.com/ambv/black
