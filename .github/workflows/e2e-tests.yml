@@ -168,7 +168,7 @@ jobs:
   run:
     # The name is what a reviewer sees beside the approval, so it carries the
     # pull request and the commit that the approval is for.
-    name: ${{ needs.resolve.outputs.sha && format('Run pull request {0} at {1}', needs.resolve.outputs.number, needs.resolve.outputs.sha) || 'Run in CodeBuild' }}
+    name: Run pull request ${{ needs.resolve.outputs.number }} at ${{ needs.resolve.outputs.sha }}
     needs: resolve
     if: needs.resolve.outputs.sha != ''
     runs-on: ubuntu-latest
