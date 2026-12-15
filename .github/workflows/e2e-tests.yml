@@ -46,9 +46,18 @@
 
 name: E2E Tests
 
-# The title of the pull request helps a person find the run. Its author
-# chooses the title, so the commit, which comes from GitHub, is beside it.
-run-name: E2E for ${{ github.event.workflow_run.display_title }} at ${{ github.event.workflow_run.head_sha }}
+# The name says what the run is for, or why it offers nothing: the workflow
+# starts whenever the unit tests finish, also after a push. The title of the
+# pull request helps a person find the run. Its author chooses the title, so
+# the commit, which comes from GitHub, is beside it.
+run-name: >-
+  ${{
+  github.event.workflow_run.event != 'pull_request'
+  && format('E2E not offered: unit tests ran for a {0}', github.event.workflow_run.event)
+  || github.event.workflow_run.conclusion != 'success'
+  && format('E2E not offered: unit tests ended with {0} for {1}', github.event.workflow_run.conclusion, github.event.workflow_run.display_title)
+  || format('E2E for {0} at {1}', github.event.workflow_run.display_title, github.event.workflow_run.head_sha)
+  }}
 
 on:
   # This trigger gives a workflow the repository's credentials for an event
@@ -166,9 +175,10 @@ jobs:
             -f target_url="${RUN_URL}" > /dev/null
 
   run:
-    # The name is what a reviewer sees beside the approval, so it carries the
-    # pull request and the commit that the approval is for.
-    name: Run pull request ${{ needs.resolve.outputs.number }} at ${{ needs.resolve.outputs.sha }}
+    # A fixed name: GitHub shows the name of a skipped job as written, so an
+    # expression here would appear as text. The pull request and the commit
+    # are in the run name and in the summary of the first job.
+    name: Run in CodeBuild
     needs: resolve
     if: needs.resolve.outputs.sha != ''
     runs-on: ubuntu-latest
