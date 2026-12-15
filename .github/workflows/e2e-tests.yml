@@ -46,9 +46,9 @@
 
 name: E2E Tests
 
-# The commit comes from GitHub. The title of the pull request does not appear
-# here, because its author chooses it.
-run-name: E2E for commit ${{ github.event.workflow_run.head_sha }}
+# The title of the pull request helps a person find the run. Its author
+# chooses the title, so the commit, which comes from GitHub, is beside it.
+run-name: E2E for ${{ github.event.workflow_run.display_title }} at ${{ github.event.workflow_run.head_sha }}
 
 on:
   # This trigger gives a workflow the repository's credentials for an event
