@@ -176,8 +176,8 @@ jobs:
 
   run:
     # A fixed name: GitHub shows the name of a skipped job as written, so an
-    # expression here would appear as text. The pull request and the commit
-    # are in the run name and in the summary of the first job.
+    # expression here would appear as text. The commit is in the run name, and
+    # the pull request number is in the summary of the first job.
     name: Run in CodeBuild
     needs: resolve
     if: needs.resolve.outputs.sha != ''
