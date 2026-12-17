@@ -1,5 +1,7 @@
 #!/bin/bash -e
 
+# Fork workflow check: reject.
+
 EXIT_CODE=0
 PROJECT_ROOT='../../tests/data/nested-create'
 
