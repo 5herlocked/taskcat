@@ -1,5 +1,7 @@
 #!/bin/bash -e
 
+# Fork workflow check: stale updated.
+
 # Fork workflow check: stale.
 
 EXIT_CODE=0
