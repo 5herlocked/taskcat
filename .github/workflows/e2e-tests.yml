@@ -21,7 +21,7 @@
 # Runs can overlap. On the runner, a later run sweeps leftover fixture buckets
 # and top-level stacks between two hours and 30 days old. Two hours exceeds
 # both the 45-minute job timeout and the one-hour AWS session. The sweep
-# leaves older resources and everything that predates its introduction alone.
+# leaves resources that are 30 days old or older alone.
 #
 # The unit test result decides only when a run is offered. A pull request can
 # change its own unit test workflow, so the approval is the control.
@@ -284,18 +284,18 @@ jobs:
           from fnmatch import fnmatchcase
 
           # Leave active runs alone. Sweep recent leftovers, never old resources
-          # that happen to match a fixture name. Exclude everything before rollout.
+          # that happen to match a fixture name.
           minimum_age = timedelta(hours=2)
           maximum_age = timedelta(days=30)
-          rollout = datetime(2026, 12, 17, tzinfo=timezone.utc)
           now = datetime.now(timezone.utc)
           projects = ("nested-create", "badtemplateurl", "retain-resources")
 
           def eligible(name, timestamp):
               created = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-              if created >= rollout and now - created <= minimum_age:
+              age = now - created
+              if age <= minimum_age:
                   print(f"Keeping recent fixture {name}, created {timestamp}")
-              return created >= rollout and minimum_age < now - created < maximum_age
+              return minimum_age < age < maximum_age
 
           def listing(*args):
               return json.loads(subprocess.check_output(["aws", *args, "--output", "json"]))
