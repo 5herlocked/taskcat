@@ -35,5 +35,3 @@ TaskCat supports Python 3.10 through 3.14.
 
 [![PyPI - Downloads](https://img.shields.io/pypi/dw/taskcat.svg)](https://pypi.org/project/taskcat/#history)
 [![PyPI - Downloads](https://img.shields.io/pypi/dm/taskcat.svg)](https://pypi.org/project/taskcat/#history)
-
-<!-- Final e2e fixture sweep check. -->
