@@ -15,3 +15,5 @@ fi
 rm -rf ${PROJECT_ROOT}/taskcat_outputs
 
 # Fork workflow check: stale.
+
+# Fork workflow check: stale updated.
