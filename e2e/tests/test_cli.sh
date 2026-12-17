@@ -3,7 +3,7 @@
 EXIT_CODE=0
 PROJECT_ROOT='../../tests/data/nested-create'
 
-PYTHONIOENCODING=UTF-8 ${COV_CMD} ${BIN} -d test run -p ${PROJECT_ROOT}  >& /tmp/output || EXIT_CODE=$?
+PYTHONIOENCODING=UTF-8 ${COV_CMD} ${BIN} -d test run -p ${PROJECT_ROOT}  > >(tee /tmp/output | grep --line-buffered -Eo '(tCaT|tcat)-(nested-create|badtemplateurl|retain-resources)-[a-zA-Z0-9-]+' | uniq) 2>&1 || EXIT_CODE=$?
 
 if [[ ${EXIT_CODE} -ne 0 ]] ; then
     echo '$ taskcat test -p ./tests/data/nested-create'
