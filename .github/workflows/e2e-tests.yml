@@ -19,9 +19,9 @@
 # change it. The test job fetches the approved commit without a GitHub token.
 # Its code runs inside a container with credentials for the AWS test role.
 # Runs can overlap. On the runner, a later run sweeps leftover fixture buckets
-# and top-level stacks between two hours and 30 days old. Two hours exceeds
-# both the 45-minute job timeout and the one-hour AWS session. The sweep
-# leaves resources that are 30 days old or older alone.
+# and top-level stacks between two hours and one year old. Two hours exceeds
+# both the 45-minute job timeout and the one-hour AWS session. A quiet month
+# still leaves time for a later run to clean up.
 #
 # The unit test result decides only when a run is offered. A pull request can
 # change its own unit test workflow, so the approval is the control.
@@ -279,16 +279,23 @@ jobs:
         shell: python
         run: |
           import json
+          import signal
           import subprocess
           from datetime import datetime, timedelta, timezone
           from fnmatch import fnmatchcase
 
-          # Leave active runs alone. Sweep recent leftovers, never old resources
-          # that happen to match a fixture name.
+          # Leave active runs alone. Give a later run a year to sweep leftovers.
           minimum_age = timedelta(hours=2)
-          maximum_age = timedelta(days=30)
+          maximum_age = timedelta(days=365)
           now = datetime.now(timezone.utc)
           projects = ("nested-create", "badtemplateurl", "retain-resources")
+
+          def stop_sweep(signum, frame):
+              print("::warning::Sweep reached its 10-minute budget. A later run can retry.")
+              raise SystemExit(0)
+
+          signal.signal(signal.SIGALRM, stop_sweep)
+          signal.alarm(10 * 60)
 
           def eligible(name, timestamp):
               created = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
@@ -297,23 +304,29 @@ jobs:
                   print(f"Keeping recent fixture {name}, created {timestamp}")
               return minimum_age < age < maximum_age
 
-          def listing(*args):
-              return json.loads(subprocess.check_output(["aws", *args, "--output", "json"]))
+          def aws(*args, stdout):
+              try:
+                  return subprocess.run(["aws", *args], stdout=stdout, check=True, timeout=120).stdout
+              except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
+                  print(f"::warning::{error}")
+
+          def listing(key, *args):
+              data = aws(*args, "--output", "json", stdout=subprocess.PIPE)
+              return json.loads(data)[key] if data is not None else []
 
           def delete(*args):
               print("Sweeping:", *args, flush=True)
-              if subprocess.run(["aws", *args]).returncode:
-                  print("::warning::Could not sweep:", *args)
+              aws(*args, stdout=subprocess.DEVNULL)
 
           for region in ("us-east-1", "us-east-2"):
-              for stack in listing("cloudformation", "list-stacks", "--region", region)["StackSummaries"]:
+              for stack in listing("StackSummaries", "cloudformation", "list-stacks", "--region", region):
                   if (stack.get("ParentId") or stack["StackStatus"] in ("DELETE_COMPLETE", "DELETE_IN_PROGRESS")
                       or not stack["StackName"].startswith(tuple(f"tCaT-{p}-" for p in projects))):
                       continue
                   if eligible(stack["StackId"], stack["CreationTime"]):
                       delete("cloudformation", "delete-stack", "--region", region, "--stack-name", stack["StackId"])
 
-          for bucket in listing("s3api", "list-buckets")["Buckets"]:
+          for bucket in listing("Buckets", "s3api", "list-buckets"):
               name = bucket["Name"]
               if name.startswith(tuple(f"tcat-{p}-" for p in projects)) or fnmatchcase(name, "taskcat-*-logs-*"):
                   if eligible(name, bucket["CreationDate"]):
