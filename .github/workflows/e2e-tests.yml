@@ -10,15 +10,18 @@
 # in the project's AWS account.
 #
 # An approval covers one commit. A push to the pull request starts a new run
-# that waits for its own approval, and the build refuses a commit that is no
-# longer the head of the pull request. Re-running only the test job reuses that
-# approval and checks the head again. While a commit's `e2e` status is pending
+# that waits for its own approval. The test job refuses a commit that is no
+# longer the head of the pull request. A re-run waits for approval and checks
+# the head again. While a commit's `e2e` status is pending
 # or success, a later unit test run for that commit offers no second one.
 #
 # GitHub runs this workflow from the default branch, so a pull request cannot
 # change it. The test job fetches the approved commit without a GitHub token.
 # Its code runs inside a container with credentials for the AWS test role.
-# The runner records and cleans up the AWS fixtures outside the container.
+# Runs can overlap. On the runner, a later run sweeps leftover fixture buckets
+# and top-level stacks between two hours and 30 days old. Two hours exceeds
+# both the 45-minute job timeout and the one-hour AWS session. The sweep
+# leaves older resources and everything that predates its introduction alone.
 #
 # The unit test result decides only when a run is offered. A pull request can
 # change its own unit test workflow, so the approval is the control.
@@ -27,8 +30,8 @@
 #
 # AWS: an IAM OIDC provider for GitHub Actions and one role for the tests.
 # Scope its permissions to the fixtures. Its trust must match this workflow
-# file on the default branch, the repository ID and the branch subject
-# repo:<owner>/<repo>:ref:refs/heads/<default branch>. Use the repository's
+# file on the default branch, the repository ID and the environment subject
+# repo:<owner>/<repo>:environment:e2e. Use the repository's
 # actual subject prefix, including immutable IDs if enabled.
 #
 # GitHub: an environment named `e2e`, limited to the default branch, with
@@ -53,9 +56,9 @@ run-name: >-
   }}
 
 on:
-  # A reviewer approves one commit. The test job has no repository permissions.
-  # Pull request code runs in a container with only the scoped AWS role. The
-  # workflow neither restores nor saves a cache.
+  # A reviewer approves one commit in the environment named by the AWS role's
+  # trust. The job has no repository permissions. Pull request code runs only
+  # in a container with the scoped AWS role. The workflow does not use a cache.
   workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: [Unit Tests]
     types: [completed]
@@ -165,52 +168,32 @@ jobs:
             -f description="Waiting for a maintainer to approve the e2e run" \
             -f target_url="${RUN_URL}" > /dev/null
 
-  approve:
-    name: Wait for approval
+  run:
+    name: Run the e2e tests
     needs: resolve
     if: needs.resolve.outputs.sha != ''
     runs-on: ubuntu-latest
     environment: e2e
-    timeout-minutes: 5
+    timeout-minutes: 45
     permissions:
-      statuses: write
-    outputs:
-      role: ${{ steps.settings.outputs.role }}
-      region: ${{ steps.settings.outputs.region }}
+      id-token: write
     steps:
       # GitHub creates a missing environment without protection.
-      - &check-reviewers
-        name: Require an approval gate on the e2e environment
+      - name: Require an approval gate on the e2e environment
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! rules="$(gh api "repos/${GITHUB_REPOSITORY}/environments/e2e" --jq '[.protection_rules[].type] | join(",")')"; then
-            echo "::error::Could not read the e2e environment. Create it with required reviewers."
+          environment="$(gh api "repos/${GITHUB_REPOSITORY}/environments/e2e")"
+          if ! jq -e 'any(.protection_rules[]; .type == "required_reviewers" and (.reviewers | length) > 0)' <<< "${environment}" > /dev/null; then
+            echo "::error::The e2e environment has no required reviewers."
             exit 1
           fi
-          case ",${rules}," in
-            *,required_reviewers,*)
-              echo "The e2e environment has required reviewers."
-              ;;
-            *)
-              echo "::error::The e2e environment has no required reviewers. Add them before running the tests."
-              exit 1
-              ;;
-          esac
+          if ! jq -e '.can_admins_bypass == false' <<< "${environment}" > /dev/null; then
+            echo "::error::Administrator bypass must be disabled on the e2e environment."
+            exit 1
+          fi
 
-      - name: Mark the commit as approved
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SHA: ${{ needs.resolve.outputs.sha }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          gh api "repos/${GITHUB_REPOSITORY}/statuses/${SHA}" \
-            -f state=pending -f context=e2e \
-            -f description="E2E run approved" \
-            -f target_url="${RUN_URL}" > /dev/null
-
-      - name: Read the AWS test settings
-        id: settings
+      - name: Check the AWS test settings
         env:
           ROLE: ${{ vars.E2E_ROLE_ARN }}
           REGION: ${{ vars.E2E_AWS_REGION }}
@@ -223,26 +206,6 @@ jobs:
             echo "::error::Set E2E_AWS_REGION to the AWS Region for the tests."
             exit 1
           fi
-          {
-            echo "role=${ROLE}"
-            echo "region=${REGION}"
-          } >> "${GITHUB_OUTPUT}"
-
-  test:
-    name: Run the e2e tests
-    needs: [resolve, approve]
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    permissions:
-      id-token: write
-    # Only an approved test claims a slot. Its cleanup must finish before the
-    # next test records the fixtures already in the shared account.
-    concurrency:
-      group: taskcat-e2e-tests
-      cancel-in-progress: false
-    steps:
-      # This job can be re-run without re-running the approval job.
-      - *check-reviewers
 
       - name: Fetch the approved commit
         env:
@@ -267,33 +230,12 @@ jobs:
           echo "Fetched pull request #${PR_NUMBER} at ${head}."
 
       - name: Assume the AWS test role
+        id: credentials
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
-          role-to-assume: ${{ needs.approve.outputs.role }}
-          aws-region: ${{ needs.approve.outputs.region }}
+          role-to-assume: ${{ vars.E2E_ROLE_ARN }}
+          aws-region: ${{ vars.E2E_AWS_REGION }}
           role-session-name: e2e-${{ github.run_id }}-${{ github.run_attempt }}
-
-      - name: Record existing fixture buckets and stacks
-        working-directory: ${{ runner.temp }}
-        run: |
-          # Publish both lists together after the AWS calls succeed. Keep the
-          # lists and this script outside the container.
-          cat > list-fixtures.sh <<'SCRIPT'
-          set -euo pipefail
-          export LC_ALL=C
-          mkdir "$1.tmp"
-          aws s3api list-buckets --query 'Buckets[].Name' --output text | tr '\t' '\n' \
-            | awk '/^(tcat-|taskcat-.*-logs-)/' | sort > "$1.tmp/buckets"
-          for region in us-east-1 us-east-2; do
-            aws cloudformation list-stacks --region "${region}" \
-              --stack-status-filter CREATE_COMPLETE CREATE_IN_PROGRESS CREATE_FAILED ROLLBACK_COMPLETE ROLLBACK_FAILED ROLLBACK_IN_PROGRESS DELETE_FAILED \
-              --query 'StackSummaries[].StackName' --output text | tr '\t' '\n' \
-              | awk -v region="${region}" '/^tCaT-/ {print region, $0}'
-          done > "$1.tmp/unsorted-stacks"
-          sort "$1.tmp/unsorted-stacks" > "$1.tmp/stacks"
-          mv "$1.tmp" "$1"
-          SCRIPT
-          bash list-fixtures.sh before
 
       - name: Run the three AWS scripts in a container
         run: |
@@ -302,22 +244,22 @@ jobs:
           echo "::stop-commands::${token}"
           trap 'echo "::${token}::"' EXIT
 
-          # To update the digest: docker buildx imagetools inspect python:3.12-slim-bookworm
+          # To update the digest: docker buildx imagetools inspect python:3.12-bookworm
           docker run --rm -i --mount "type=bind,source=${GITHUB_WORKSPACE}/src,target=/src" --workdir /src \
+            --user "$(id -u):$(id -g)" -e HOME=/tmp/home --cap-drop=ALL --security-opt=no-new-privileges \
+            --pids-limit=1024 --memory=4g \
             -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN -e AWS_REGION -e AWS_DEFAULT_REGION \
-            python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 bash -seuo pipefail <<'TESTS'
-          # GitPython needs the git executable, which the slim image omits.
-          apt-get -qq update
-          apt-get -qq install --no-install-recommends -y git
-          python -m venv /tmp/e2e-venv
+            python:3.12-bookworm@sha256:d1f53c761efb83cc3c238a8ee02e85384c7482f2b282fcbc817e5a38e3d55cd7 bash -seuo pipefail <<'TESTS'
+          mkdir -p "${HOME}"
+          python -m venv /tmp/e2e-venv < /dev/null
           export PATH="/tmp/e2e-venv/bin:${PATH}"
-          python -m pip install --quiet .
-          taskcat --version
+          python -m pip install --quiet . < /dev/null
+          taskcat --version < /dev/null
           cd e2e/tests
           failed=""
           for script in test_cli.sh test_import.sh test_stack_url_helper.sh; do
             echo "=== ${script}"
-            if BIN=taskcat COV_CMD="" bash "./${script}"; then
+            if BIN=taskcat COV_CMD="" bash "./${script}" < /dev/null; then
               echo "PASSED: ${script}"
             else
               echo "FAILED: ${script}"
@@ -331,40 +273,55 @@ jobs:
           echo "e2e passed: all three scripts"
           TESTS
 
-      - name: Clean up new fixture stacks and buckets
-        if: always()
+      - name: Sweep recent idle fixtures
+        if: always() && steps.credentials.outcome == 'success'
         working-directory: ${{ runner.temp }}
+        shell: python
         run: |
-          if [[ ! -f before/buckets || ! -f before/stacks ]]; then
-            echo "The tests did not start. Nothing to clean up."
-            exit 0
-          fi
-          export LC_ALL=C
-          bash list-fixtures.sh after
-          comm -13 before/stacks after/stacks > new-stacks
-          comm -13 before/buckets after/buckets > new-buckets
-          failed=0
-          while read -r region stack; do
-            case "${stack}" in
-              tCaT-nested-create-*|tCaT-badtemplateurl-*|tCaT-retain-resources-*)
-                echo "Deleting leftover stack ${stack} in ${region}"
-                aws cloudformation delete-stack --region "${region}" --stack-name "${stack}" || failed=1
-                ;;
-            esac
-          done < new-stacks
-          while read -r bucket; do
-            case "${bucket}" in
-              tcat-nested-create-*|tcat-badtemplateurl-*|tcat-retain-resources-*|taskcat-*-logs-*)
-                echo "Removing leftover bucket ${bucket}"
-                aws s3 rb "s3://${bucket}" --force > /dev/null || failed=1
-                ;;
-            esac
-          done < new-buckets
-          exit "${failed}"
+          import json
+          import subprocess
+          from datetime import datetime, timedelta, timezone
+          from fnmatch import fnmatchcase
+
+          # Leave active runs alone. Sweep recent leftovers, never old resources
+          # that happen to match a fixture name. Exclude everything before rollout.
+          minimum_age = timedelta(hours=2)
+          maximum_age = timedelta(days=30)
+          rollout = datetime(2026, 12, 17, tzinfo=timezone.utc)
+          now = datetime.now(timezone.utc)
+          projects = ("nested-create", "badtemplateurl", "retain-resources")
+
+          def eligible(name, timestamp):
+              created = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+              if created >= rollout and now - created <= minimum_age:
+                  print(f"Keeping recent fixture {name}, created {timestamp}")
+              return created >= rollout and minimum_age < now - created < maximum_age
+
+          def listing(*args):
+              return json.loads(subprocess.check_output(["aws", *args, "--output", "json"]))
+
+          def delete(*args):
+              print("Sweeping:", *args, flush=True)
+              if subprocess.run(["aws", *args]).returncode:
+                  print("::warning::Could not sweep:", *args)
+
+          for region in ("us-east-1", "us-east-2"):
+              for stack in listing("cloudformation", "list-stacks", "--region", region)["StackSummaries"]:
+                  if (stack.get("ParentId") or stack["StackStatus"] in ("DELETE_COMPLETE", "DELETE_IN_PROGRESS")
+                      or not stack["StackName"].startswith(tuple(f"tCaT-{p}-" for p in projects))):
+                      continue
+                  if eligible(stack["StackId"], stack["CreationTime"]):
+                      delete("cloudformation", "delete-stack", "--region", region, "--stack-name", stack["StackId"])
+
+          for bucket in listing("s3api", "list-buckets")["Buckets"]:
+              name = bucket["Name"]
+              if name.startswith(tuple(f"tcat-{p}-" for p in projects)) or fnmatchcase(name, "taskcat-*-logs-*"):
+                  if eligible(name, bucket["CreationDate"]):
+                      delete("s3", "rb", f"s3://{name}", "--force")
 
   report:
     name: Report the result
-    needs: [resolve, approve, test]
+    needs: [resolve, run]
     if: always() && needs.resolve.outputs.sha != ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -375,19 +332,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ needs.resolve.outputs.sha }}
-          APPROVAL: ${{ needs.approve.result }}
-          RESULT: ${{ needs.test.result }}
+          RESULT: ${{ needs.run.result }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           if [[ "${RESULT}" == "success" ]]; then
             state=success
             description="E2E tests passed"
-          elif [[ "${APPROVAL}" != "success" ]]; then
-            state=failure
-            description="E2E run not approved"
           else
             state=failure
-            description="E2E tests ended with ${RESULT}"
+            description="E2E run ended with result: ${RESULT}"
           fi
           gh api "repos/${GITHUB_REPOSITORY}/statuses/${SHA}" \
             -f state="${state}" -f context=e2e \
