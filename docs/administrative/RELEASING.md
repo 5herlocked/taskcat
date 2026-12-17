@@ -1,8 +1,8 @@
 # Releasing taskcat
 
 A release takes two steps by a maintainer and a workflow that acts only after
-both. There is no release branch, no bot that bumps the version, and no
-release that starts from the text of a commit message.
+both. The workflow uses no release branch, bumps no version, and does not
+start from the text of a commit message.
 
 ## 1. Bump the version
 
